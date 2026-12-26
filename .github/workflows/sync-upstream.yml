@@ -1,0 +1,85 @@
+name: Sync upstream and build side-by-side PixelBoard
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: side-by-side-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      NEW_ID: com.vladyslavbokovnia.pixelboard
+
+    steps:
+      - name: Checkout side-by-side branch
+        uses: actions/checkout@v4
+        with:
+          ref: side-by-side
+          fetch-depth: 0
+
+      - name: Merge latest upstream main
+        id: sync
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/Akshayykadam/PixelBoard.git
+          git fetch upstream main
+          before="$(git rev-parse HEAD)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-edit upstream/main
+          after="$(git rev-parse HEAD)"
+          if [ "$before" = "$after" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "side-by-side is already up to date"
+            exit 0
+          fi
+          git push origin HEAD:side-by-side
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up OpenJDK 21
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        if: steps.sync.outputs.changed == 'true'
+        uses: android-actions/setup-android@v4
+
+      - name: Rename package for side-by-side install
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cd pixelboard-patches
+          grep -rlF '"com.akshaykadam.pixelboard"' patches/src/main extensions/extension/src/main \
+            | xargs sed -i "s/\"com\.akshaykadam\.pixelboard\"/\"$NEW_ID\"/g"
+          grep -rF "GBOARD_PATCHED_PACKAGE_NAME = \"$NEW_ID\"" patches/src/main
+          sed -i 's/"PixelBoard"/"PixelBoard VB"/g' \
+            patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/GboardPatchesSettingsPatch.kt
+
+      - name: Build patch bundle
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          cd pixelboard-patches
+          chmod +x gradlew
+          ./gradlew :patches:buildAndroid
+
+      - name: Upload updated patch bundle
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixelboard-side-by-side
+          path: pixelboard-patches/patches/build/libs/*.mpp
+          if-no-files-found: error
+          retention-days: 30
